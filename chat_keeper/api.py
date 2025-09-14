@@ -2,174 +2,226 @@
 
 from datetime import datetime
 from flask import Flask, request, jsonify
-from chat_keeper.storage import ConversationStorage
-from chat_keeper.models import Conversation, Message
-from chat_keeper.search import ConversationSearch
+from .models import Conversation, Message
+from .storage import ConversationStorage
+from .search import ConversationSearch
+import uuid
+
+app = Flask(__name__)
+storage = ConversationStorage()
+search = ConversationSearch(storage)
 
 
-def create_app(storage_path: str = "conversations") -> Flask:
-    """Create and configure the Flask application."""
-    app = Flask(__name__)
-    storage = ConversationStorage(storage_path)
-    search = ConversationSearch(storage)
-    
-    @app.route("/health", methods=["GET"])
-    def health_check():
-        """Health check endpoint."""
-        return jsonify({"status": "healthy", "service": "chat-keeper"})
-    
-    @app.route("/conversations", methods=["POST"])
-    def create_conversation():
-        """Create a new conversation."""
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint."""
+    return jsonify({"status": "healthy", "timestamp": datetime.now().isoformat()})
+
+
+@app.route('/conversations', methods=['POST'])
+def create_conversation():
+    """Create a new conversation."""
+    try:
         data = request.get_json()
         
-        if not data or "title" not in data:
-            return jsonify({"error": "Title is required"}), 400
+        if not data:
+            return jsonify({"error": "Request body is required"}), 400
+        
+        # Validate messages if provided
+        messages = []
+        if data.get('messages'):
+            if not isinstance(data['messages'], list):
+                return jsonify({"error": "Messages must be a list"}), 400
+            
+            for msg_data in data['messages']:
+                if not isinstance(msg_data, dict):
+                    return jsonify({"error": "Each message must be an object"}), 400
+                if not msg_data.get('role') or not msg_data.get('content'):
+                    return jsonify({"error": "Each message must have role and content"}), 400
+                
+                messages.append(Message(
+                    role=str(msg_data['role']),
+                    content=str(msg_data['content']),
+                    timestamp=datetime.now()
+                ))
+        
+        # Validate tags if provided
+        tags = []
+        if data.get('tags'):
+            if not isinstance(data['tags'], list):
+                return jsonify({"error": "Tags must be a list"}), 400
+            tags = [str(t).strip() for t in data['tags'] if t and str(t).strip()]
         
         conversation = Conversation(
-            title=data["title"],
-            tags=data.get("tags", [])
+            id=str(uuid.uuid4()),
+            title=str(data.get('title', 'Untitled'))[:200],  # Limit title length
+            tags=tags[:20],  # Limit number of tags
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            messages=messages
         )
         
-        # Add initial messages if provided
-        for msg_data in data.get("messages", []):
-            message = Message(
-                role=msg_data.get("role", "user"),
-                content=msg_data.get("content", "")
-            )
-            conversation.add_message(message)
-        
-        storage.save_conversation(conversation)
+        conversation_id = storage.save(conversation)
         
         return jsonify({
-            "id": conversation.id,
+            "id": conversation_id,
             "message": "Conversation created successfully"
         }), 201
-    
-    @app.route("/conversations", methods=["GET"])
-    def list_conversations():
-        """List all conversations."""
-        conversations = storage.list_conversations()
+        
+    except Exception as e:
+        return jsonify({"error": f"Failed to create conversation: {str(e)}"}), 500
+
+
+@app.route('/conversations', methods=['GET'])
+def list_conversations():
+    """List all conversations."""
+    try:
+        conversations = storage.list_all()
+        
         return jsonify({
             "conversations": [
                 {
-                    "id": c.id,
-                    "title": c.title,
-                    "tags": c.tags,
-                    "created_at": c.created_at.isoformat(),
-                    "message_count": len(c.messages)
+                    "id": conv.id,
+                    "title": conv.title,
+                    "tags": conv.tags or [],
+                    "created_at": conv.created_at.isoformat() if conv.created_at else None,
+                    "message_count": len(conv.messages) if conv.messages else 0
                 }
-                for c in conversations
+                for conv in conversations
             ]
         })
-    
-    @app.route("/conversations/<conversation_id>", methods=["GET"])
-    def get_conversation(conversation_id: str):
-        """Get a specific conversation."""
-        conversation = storage.get_conversation(conversation_id)
+    except Exception as e:
+        return jsonify({"error": f"Failed to list conversations: {str(e)}"}), 500
+
+
+@app.route('/conversations/<conversation_id>', methods=['GET'])
+def get_conversation(conversation_id):
+    """Get a specific conversation."""
+    try:
+        if not conversation_id:
+            return jsonify({"error": "Conversation ID is required"}), 400
+        
+        conversation = storage.load(conversation_id)
         
         if not conversation:
             return jsonify({"error": "Conversation not found"}), 404
         
-        return jsonify(conversation.to_dict())
-    
-    @app.route("/conversations/<conversation_id>/messages", methods=["POST"])
-    def add_message(conversation_id: str):
-        """Add a message to a conversation."""
-        conversation = storage.get_conversation(conversation_id)
+        return jsonify({
+            "id": conversation.id,
+            "title": conversation.title,
+            "tags": conversation.tags or [],
+            "created_at": conversation.created_at.isoformat() if conversation.created_at else None,
+            "updated_at": conversation.updated_at.isoformat() if conversation.updated_at else None,
+            "messages": [
+                {
+                    "role": msg.role,
+                    "content": msg.content,
+                    "timestamp": msg.timestamp.isoformat() if msg.timestamp else None
+                }
+                for msg in (conversation.messages or [])
+            ]
+        })
+    except Exception as e:
+        return jsonify({"error": f"Failed to get conversation: {str(e)}"}), 500
+
+
+@app.route('/conversations/<conversation_id>', methods=['DELETE'])
+def delete_conversation(conversation_id):
+    """Delete a conversation."""
+    try:
+        if not conversation_id:
+            return jsonify({"error": "Conversation ID is required"}), 400
+        
+        if storage.delete(conversation_id):
+            return jsonify({"message": "Conversation deleted successfully"})
+        else:
+            return jsonify({"error": "Conversation not found"}), 404
+    except Exception as e:
+        return jsonify({"error": f"Failed to delete conversation: {str(e)}"}), 500
+
+
+@app.route('/conversations/<conversation_id>/messages', methods=['POST'])
+def add_message(conversation_id):
+    """Add a message to an existing conversation."""
+    try:
+        if not conversation_id:
+            return jsonify({"error": "Conversation ID is required"}), 400
+        
+        conversation = storage.load(conversation_id)
         
         if not conversation:
             return jsonify({"error": "Conversation not found"}), 404
         
         data = request.get_json()
         
-        if not data or "content" not in data:
-            return jsonify({"error": "Content is required"}), 400
+        if not data:
+            return jsonify({"error": "Request body is required"}), 400
+        
+        if not data.get('role') or not data.get('content'):
+            return jsonify({"error": "Message must have role and content"}), 400
         
         message = Message(
-            role=data.get("role", "user"),
-            content=data["content"]
+            role=str(data['role']),
+            content=str(data['content']),
+            timestamp=datetime.now()
         )
         
-        conversation.add_message(message)
-        storage.save_conversation(conversation)
+        if conversation.messages is None:
+            conversation.messages = []
+        conversation.messages.append(message)
+        conversation.updated_at = datetime.now()
         
-        return jsonify({
-            "id": message.id,
-            "message": "Message added successfully"
-        }), 201
-    
-    @app.route("/conversations/<conversation_id>", methods=["DELETE"])
-    def delete_conversation(conversation_id: str):
-        """Delete a conversation."""
-        success = storage.delete_conversation(conversation_id)
+        storage.save(conversation)
         
-        if not success:
-            return jsonify({"error": "Conversation not found"}), 404
+        return jsonify({"message": "Message added successfully"}), 201
+    except Exception as e:
+        return jsonify({"error": f"Failed to add message: {str(e)}"}), 500
+
+
+@app.route('/search', methods=['GET'])
+def search_conversations():
+    """Search conversations."""
+    try:
+        query = request.args.get('q', '').strip()
+        tags = request.args.getlist('tag')
         
-        return jsonify({"message": "Conversation deleted successfully"})
-    
-    @app.route("/search", methods=["GET"])
-    def search_conversations():
-        """Search conversations with various filters."""
-        text_query = request.args.get("q")
-        tags = request.args.getlist("tag")
-        start_date_str = request.args.get("start_date")
-        end_date_str = request.args.get("end_date")
-        match_all_tags = request.args.get("match_all", "false").lower() == "true"
+        # Parse limit with validation
+        try:
+            limit = int(request.args.get('limit', 50))
+        except ValueError:
+            limit = 50
         
-        start_date = None
-        end_date = None
-        
-        if start_date_str:
-            try:
-                start_date = datetime.fromisoformat(start_date_str)
-            except ValueError:
-                return jsonify({"error": "Invalid start_date format"}), 400
-        
-        if end_date_str:
-            try:
-                end_date = datetime.fromisoformat(end_date_str)
-            except ValueError:
-                return jsonify({"error": "Invalid end_date format"}), 400
-        
-        results = search.combined_search(
-            text_query=text_query,
+        results = search.search(
+            query=query if query else None,
             tags=tags if tags else None,
-            start_date=start_date,
-            end_date=end_date,
-            match_all_tags=match_all_tags
+            limit=limit
         )
         
         return jsonify({
             "results": [
                 {
-                    "id": c.id,
-                    "title": c.title,
-                    "tags": c.tags,
-                    "created_at": c.created_at.isoformat(),
-                    "message_count": len(c.messages)
+                    "id": r.conversation.id,
+                    "title": r.conversation.title,
+                    "tags": r.conversation.tags or [],
+                    "score": r.score,
+                    "matches": r.matches
                 }
-                for c in results
-            ],
-            "count": len(results)
+                for r in results
+            ]
         })
-    
-    @app.route("/tags", methods=["GET"])
-    def get_all_tags():
-        """Get all unique tags."""
+    except Exception as e:
+        return jsonify({"error": f"Search failed: {str(e)}"}), 500
+
+
+@app.route('/tags', methods=['GET'])
+def get_tags():
+    """Get all unique tags."""
+    try:
         tags = search.get_all_tags()
         return jsonify({"tags": tags})
-    
-    @app.route("/statistics", methods=["GET"])
-    def get_statistics():
-        """Get conversation statistics."""
-        stats = search.get_statistics()
-        return jsonify(stats)
-    
-    return app
+    except Exception as e:
+        return jsonify({"error": f"Failed to get tags: {str(e)}"}), 500
 
 
-if __name__ == "__main__":
-    app = create_app()
+if __name__ == '__main__':
     app.run(debug=True, port=5000)
