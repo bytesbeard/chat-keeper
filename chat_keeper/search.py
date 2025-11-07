@@ -1,129 +1,202 @@
-"""Search functionality for chat conversations."""
+"""Search functionality for Chat Keeper."""
 
 from datetime import datetime
-from typing import List, Optional
-from .models import Conversation, SearchResult
+from typing import List, Optional, Dict, Any
+
+from .models import Conversation, Message
 from .storage import ConversationStorage
+from .utils import parse_search_query, truncate_text
 
 
-class ConversationSearch:
-    """Search and filter conversations."""
+class SearchEngine:
+    """Search engine for finding conversations and messages."""
     
     def __init__(self, storage: ConversationStorage):
+        """Initialize search engine with storage backend.
+        
+        Args:
+            storage: The conversation storage instance
+        """
         self.storage = storage
     
     def search(
         self,
-        query: Optional[str] = None,
-        tags: Optional[List[str]] = None,
+        query: str,
         start_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
         limit: int = 50
-    ) -> List[SearchResult]:
-        """Search conversations by text, tags, or date range."""
-        # Validate limit
-        if limit <= 0:
-            limit = 50
-        elif limit > 500:
-            limit = 500
+    ) -> List[Dict[str, Any]]:
+        """Search conversations by text content.
         
-        conversations = self.storage.list_all()
+        Args:
+            query: Search query string (supports tag: and role: operators)
+            start_date: Optional start date filter
+            end_date: Optional end date filter
+            limit: Maximum number of results
+            
+        Returns:
+            List of matching conversation summaries with context
+        """
+        parsed = parse_search_query(query)
         results = []
         
-        # Normalize query
-        query_lower = query.lower().strip() if query else None
-        
-        # Normalize tags
-        normalized_tags = None
-        if tags:
-            normalized_tags = [t.lower().strip() for t in tags if t and t.strip()]
-            if not normalized_tags:
-                normalized_tags = None
-        
-        for conv in conversations:
-            if not conv:
-                continue
-                
-            score = 0.0
-            matches = []
+        for conv_summary in self.storage.list_conversations():
+            # Apply date filters
+            conv_date = datetime.fromisoformat(conv_summary["created_at"])
             
-            # Date filtering with safe comparison
-            conv_date = conv.created_at or datetime.min
             if start_date and conv_date < start_date:
                 continue
             if end_date and conv_date > end_date:
                 continue
             
-            # Tag filtering
-            if normalized_tags:
-                conv_tags_lower = [t.lower() for t in (conv.tags or [])]
-                matching_tags = set(normalized_tags) & set(conv_tags_lower)
-                if not matching_tags:
-                    continue
-                score += len(matching_tags) * 10
-                matches.extend([f"tag:{t}" for t in matching_tags])
-            
-            # Text search
-            if query_lower:
-                # Search in title
-                title = conv.title or ""
-                if query_lower in title.lower():
-                    score += 20
-                    matches.append("title")
-                
-                # Search in messages
-                message_matches = 0
-                for msg in (conv.messages or []):
-                    content = msg.content or ""
-                    if query_lower in content.lower():
-                        message_matches += 1
-                
-                if message_matches > 0:
-                    score += min(message_matches * 5, 30)  # Cap message score
-                    matches.append(f"messages:{message_matches}")
-                
-                # Skip if no text matches when query provided
-                if not matches:
+            # Apply tag filter from parsed query
+            if parsed["tags"]:
+                conv_tags = [t.lower() for t in conv_summary.get("tags", [])]
+                if not any(tag in conv_tags for tag in parsed["tags"]):
                     continue
             
-            # If no query or tags, include all (after date filtering)
-            if not query_lower and not normalized_tags:
-                score = 1.0
+            # Load full conversation for text search
+            conversation = self.storage.load(conv_summary["id"])
+            if not conversation:
+                continue
             
-            if score > 0:
-                results.append(SearchResult(
-                    conversation=conv,
-                    score=score,
-                    matches=matches
-                ))
+            # Search in messages
+            matching_messages = self._search_messages(
+                conversation.messages,
+                parsed["text"],
+                parsed["roles"]
+            )
+            
+            if matching_messages or not parsed["text"]:
+                results.append({
+                    "id": conversation.id,
+                    "title": conversation.title,
+                    "created_at": conv_summary["created_at"],
+                    "tags": conversation.tags,
+                    "message_count": len(conversation.messages),
+                    "matches": matching_messages[:3],
+                    "relevance_score": len(matching_messages)
+                })
+            
+            if len(results) >= limit:
+                break
         
-        # Sort by score descending
-        results.sort(key=lambda r: r.score, reverse=True)
+        # Sort by relevance
+        results.sort(key=lambda x: x["relevance_score"], reverse=True)
         
-        return results[:limit]
+        return results
     
-    def get_all_tags(self) -> List[str]:
-        """Get all unique tags across conversations."""
-        tags = set()
-        conversations = self.storage.list_all()
+    def _search_messages(
+        self,
+        messages: List[Message],
+        query_text: str,
+        roles: List[str]
+    ) -> List[Dict[str, Any]]:
+        """Search within messages for matching content.
         
-        for conv in conversations:
-            if conv and conv.tags:
-                for tag in conv.tags:
-                    if tag and tag.strip():
-                        tags.add(tag.strip())
+        Args:
+            messages: List of messages to search
+            query_text: Text to search for
+            roles: List of roles to filter by
+            
+        Returns:
+            List of matching message snippets
+        """
+        matches = []
+        query_lower = query_text.lower() if query_text else ""
         
-        return sorted(tags, key=str.lower)
+        for i, msg in enumerate(messages):
+            # Apply role filter
+            if roles and msg.role not in roles:
+                continue
+            
+            # Apply text filter
+            if query_lower and query_lower not in msg.content.lower():
+                continue
+            
+            # Find context around match
+            snippet = self._extract_snippet(msg.content, query_lower)
+            
+            matches.append({
+                "index": i,
+                "role": msg.role,
+                "snippet": snippet,
+                "timestamp": msg.timestamp.isoformat()
+            })
+        
+        return matches
     
-    def get_by_tag(self, tag: str) -> List[Conversation]:
-        """Get all conversations with a specific tag."""
-        if not tag or not tag.strip():
+    def _extract_snippet(
+        self,
+        content: str,
+        query: str,
+        context_chars: int = 100
+    ) -> str:
+        """Extract a snippet around the query match.
+        
+        Args:
+            content: Full message content
+            query: Query to find
+            context_chars: Characters of context on each side
+            
+        Returns:
+            Snippet with context
+        """
+        if not query:
+            return truncate_text(content, max_length=150)
+        
+        lower_content = content.lower()
+        pos = lower_content.find(query)
+        
+        if pos == -1:
+            return truncate_text(content, max_length=150)
+        
+        start = max(0, pos - context_chars)
+        end = min(len(content), pos + len(query) + context_chars)
+        
+        snippet = content[start:end]
+        
+        if start > 0:
+            snippet = "..." + snippet
+        if end < len(content):
+            snippet = snippet + "..."
+        
+        return snippet
+    
+    def find_similar(
+        self,
+        conversation_id: str,
+        limit: int = 5
+    ) -> List[Dict[str, Any]]:
+        """Find conversations similar to a given one based on tags.
+        
+        Args:
+            conversation_id: ID of the reference conversation
+            limit: Maximum number of similar conversations
+            
+        Returns:
+            List of similar conversation summaries
+        """
+        conversation = self.storage.load(conversation_id)
+        if not conversation or not conversation.tags:
             return []
-            
-        tag_lower = tag.lower().strip()
-        conversations = self.storage.list_all()
         
-        return [
-            conv for conv in conversations
-            if conv and conv.tags and any(t.lower() == tag_lower for t in conv.tags)
-        ]
+        ref_tags = set(t.lower() for t in conversation.tags)
+        candidates = []
+        
+        for conv_summary in self.storage.list_conversations():
+            if conv_summary["id"] == conversation_id:
+                continue
+            
+            conv_tags = set(t.lower() for t in conv_summary.get("tags", []))
+            overlap = len(ref_tags & conv_tags)
+            
+            if overlap > 0:
+                candidates.append({
+                    **conv_summary,
+                    "similarity_score": overlap / len(ref_tags | conv_tags)
+                })
+        
+        candidates.sort(key=lambda x: x["similarity_score"], reverse=True)
+        
+        return candidates[:limit]
